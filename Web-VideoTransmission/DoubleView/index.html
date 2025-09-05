@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Dual Auto-Stream WebRTC Receiver (Corrected)</title>
+    <style>
+        body { font-family: sans-serif; margin: 10px; background-color: #2b2b2b; color: #dcdcdc; display: flex; flex-direction: column; align-items: center;}
+        h1 { text-align: center; color: #00aaff; margin-bottom: 15px;}
+        .video-layout { display: flex; justify-content: space-around; width: 95%; max-width: 1600px; margin-bottom: 10px;}
+        .video-wrapper { border: 1px solid #555; margin: 5px; background-color: #3c3f41; padding:5px; border-radius: 4px; width: 48%; display: flex; flex-direction: column; align-items: center;}
+        video { width: 100%; height: auto; background-color: #000; }
+        .video-label { text-align: center; color: #00aaff; font-weight: bold; margin-top: 5px; font-size: 0.9em;}
+        .logs-container { text-align: center; margin-top:15px; width: 95%; max-width: 1600px;}
+        h3 {color: #00aaff;}
+        #logs { background-color: #313335; color: #c3c3c3; padding: 10px; border-radius: 4px; max-height: 250px; overflow-y: auto; font-family: monospace; font-size: 0.8em; text-align: left; white-space: pre-wrap;}
+    </style>
+</head>
+<body>
+    <h1>Dual Auto-Stream WebRTC</h1>
+    <div class="video-layout">
+        <div class="video-wrapper">
+            <video id="leftVideo" autoplay playsinline controls muted></video>
+            <div class="video-label">Left Eye (from /dev/video0)</div>
+        </div>
+        <div class="video-wrapper">
+            <video id="rightVideo" autoplay playsinline controls muted></video>
+            <div class="video-label">Right Eye (from /dev/video2)</div>
+        </div>
+    </div>
+    <div class="logs-container">
+        <h3>Client Logs:</h3>
+        <div id="logs"></div>
+    </div>
+
+    <script>
+        const leftVideoElement = document.getElementById('leftVideo');
+        const rightVideoElement = document.getElementById('rightVideo');
+        const logsElement = document.getElementById('logs');
+
+        const WS_URL_BASE = `${window.location.protocol === "https:" ? "wss":"ws"}://${window.location.hostname}:${window.location.port}`;
+        const STUN_SERVER_URL = 'stun:stun.l.google.com:19302';
+
+        let connections = {
+            left: { pc: null, ws: null, clientId: null, videoElement: leftVideoElement, wsUrl: `${WS_URL_BASE}/ws_left`, connected: false, offerRetryTimeout: null },
+            right: { pc: null, ws: null, clientId: null, videoElement: rightVideoElement, wsUrl: `${WS_URL_BASE}/ws_right`, connected: false, offerRetryTimeout: null }
+        };
+
+        // DEFINE FUNCTIONS FIRST
+        function log(message, eye = null) {
+            const prefix = eye ? `[${connections[eye]?.clientId || 'Client-' + eye}]` : '[ClientGlobal]';
+            console.log(`${prefix} ${message}`);
+            const p = document.createElement('p');
+            p.textContent = `[${new Date().toLocaleTimeString()}] ${prefix} ${message}`;
+            logsElement.appendChild(p);
+            while (logsElement.childNodes.length > 300) {
+                logsElement.removeChild(logsElement.firstChild);
+            }
+            logsElement.scrollTop = logsElement.scrollHeight;
+        }
+
+        function generateClientId(eye) {
+            return "web_client_" + eye + "_" + Math.random().toString(36).substring(2, 9);
+        }
+
+        async function setupPeerConnectionAndSignaling(eye) {
+            const conn = connections[eye];
+            conn.clientId = generateClientId(eye);
+            log(`===> 1. [${conn.clientId}] ENTERING setup for ${eye} eye.`, eye);
+
+            if (conn.pc) {
+                log(`Closing previous PeerConnection for ${eye}`, eye);
+                conn.pc.onicecandidate = null; conn.pc.ontrack = null;
+                conn.pc.oniceconnectionstatechange = null; conn.pc.onconnectionstatechange = null;
+                conn.pc.onsignalingstatechange = null;
+                if (conn.pc.signalingState !== 'closed') conn.pc.close();
+            }
+            conn.pc = null;
+
+            if (conn.ws && conn.ws.readyState !== WebSocket.CLOSED) {
+                log(`Closing previous WebSocket for ${eye}`, eye);
+                conn.ws.onopen = null; conn.ws.onmessage = null; conn.ws.onerror = null; conn.ws.onclose = null;
+                conn.ws.close(1000, `Client re-initiating for ${eye}`);
+            }
+            conn.ws = null;
+
+            conn.connected = false;
+
+            log(`===> 2. [${conn.clientId}] Creating new RTCPeerConnection for ${eye}...`, eye);
+            try {
+                conn.pc = new RTCPeerConnection({ iceServers: [{ urls: STUN_SERVER_URL }] });
+            } catch (e) {
+                log(`FATAL ERROR creating RTCPeerConnection for ${eye}: ${e.message}`, eye);
+                return;
+            }
+            log(`===> 3. [${conn.clientId}] PeerConnection for ${eye} created. Setting up event handlers...`, eye);
+            const pc = conn.pc;
+
+            pc.onicecandidate = event => {
+                const currentWs = connections[eye].ws;
+                if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+                    if (event.candidate) {
+                        log(`Sending local ICE for ${eye}: ${event.candidate.candidate ? event.candidate.candidate.substring(0,30) + '...' : 'null cand'}`, eye);
+                        currentWs.send(JSON.stringify({ type: 'ice', candidate: event.candidate.toJSON(), from_id: conn.clientId, eye: eye }));
+                    } else {
+                        log(`End of local ICE candidates for ${eye}.`, eye);
+                        currentWs.send(JSON.stringify({ type: 'ice', candidate: null, from_id: conn.clientId, eye: eye }));
+                    }
+                } else {
+                    log(`ICE for ${eye} generated, but WebSocket not open. State: ${currentWs ? currentWs.readyState : 'null'}`, eye);
+                }
+            };
+
+            pc.ontrack = event => {
+                log(`Remote track received for ${eye}! Kind: ${event.track.kind}, ID: ${event.track.id}`, eye);
+                if (event.track.kind === 'video') {
+                    if (event.streams && event.streams[0]) {
+                        conn.videoElement.srcObject = event.streams[0];
+                    } else {
+                        log(`No event.streams[0] for ${eye}, creating new MediaStream.`, eye);
+                        let inboundStream = new MediaStream([event.track]);
+                        conn.videoElement.srcObject = inboundStream;
+                    }
+                    conn.videoElement.play().catch(e => {
+                        log(`Video play error for ${eye}: ${e.name} - ${e.message}`, eye);
+                        if (e.name === "NotAllowedError") {
+                            conn.videoElement.onclick = () => {
+                                conn.videoElement.play().then(()=>log(`Playback started after click for ${eye}.`, eye)).catch(err=>log(`Play after click failed for ${eye}: ${err}`, eye));
+                                conn.videoElement.onclick = null;
+                            };
+                            log(`Click video element for ${eye} to play if autoplay failed.`, eye);
+                        }
+                    });
+                }
+            };
+
+            pc.oniceconnectionstatechange = () => log(`ICE State for ${eye}: ${pc.iceConnectionState}`, eye);
+            pc.onconnectionstatechange = () => {
+                log(`PC State for ${eye}: ${pc.connectionState}`, eye);
+                if (pc.connectionState === 'connected') {
+                    connections[eye].connected = true;
+                    if (conn.offerRetryTimeout) { clearTimeout(conn.offerRetryTimeout); conn.offerRetryTimeout = null; }
+                } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+                    log(`PeerConnection for ${eye} is ${pc.connectionState}.`, eye);
+                    connections[eye].connected = false;
+                }
+            };
+            pc.onsignalingstatechange = () => log(`Signaling State for ${eye}: ${pc.signalingState}`, eye);
+
+            try {
+                log(`===> 4. [${conn.clientId}] Adding video transceiver (recvonly) for ${eye}.`, eye);
+                pc.addTransceiver('video', { direction: 'recvonly' });
+            } catch (e) {
+                 log(`ERROR adding transceiver for ${eye}: ${e.message}`, eye);
+                 return;
+            }
+
+            log(`===> 5. [${conn.clientId}] Connecting WebSocket for ${eye}: ${conn.wsUrl}`, eye);
+            conn.ws = new WebSocket(conn.wsUrl);
+            const ws = conn.ws;
+
+            ws.onopen = () => {
+                log(`===> 6. [${conn.clientId}] WebSocket for ${eye} ONOPEN. Sending join...`, eye);
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'join', id: conn.clientId, eye: eye, description: `Web Client for ${eye}` }));
+                    log(`===> 7. [${conn.clientId}] Join message sent for ${eye}. Waiting for server offer...`, eye);
+                } else {
+                    log(`ERROR: WebSocket for ${eye} not open in onopen handler. State: ${ws.readyState}`, eye);
+                }
+            };
+
+            ws.onmessage = async (event) => {
+                const currentPCForMsg = connections[eye].pc;
+                if (!currentPCForMsg || currentPCForMsg !== pc) {
+                    log(`Message for ${eye} received, but current PC instance is stale/mismatched. Ignoring.`, eye);
+                    return;
+                }
+                let msg;
+                try { msg = JSON.parse(event.data); }
+                catch (e) { log(`Error parsing JSON from WS for ${eye}: ${e.message}`, eye); return; }
+
+                const logPayload = msg.sdp ? msg.sdp.substring(0,60)+'...' : (msg.candidate ? JSON.stringify(msg.candidate).substring(0,70)+'...' : '');
+                log(`Received from WS for ${eye} (type: ${msg.type}, server_pc_id: ${msg.sender_id || 'N/A'}, msg_eye: ${msg.eye || 'N/A'}): ${logPayload}`, eye);
+
+                if (msg.eye !== eye) { log(`Msg for eye '${msg.eye}', this is for '${eye}'. Ignoring.`, eye); return; }
+
+                try {
+                    if (msg.type === 'offer') {
+                        // Offer received, clear any pending offer timeout for this eye
+                        if (connections[eye].offerRetryTimeout) { clearTimeout(connections[eye].offerRetryTimeout); connections[eye].offerRetryTimeout = null; }
+
+                        if (pc.signalingState !== "stable") {
+                            log(`Offer for ${eye} received in non-stable state (${pc.signalingState}). This may cause issues.`, eye);
+                        }
+                        log(`Received Offer for ${eye}. Setting remote description...`, eye);
+                        await pc.setRemoteDescription(new RTCSessionDescription({type: 'offer', sdp: msg.sdp}));
+                        log(`Remote Offer for ${eye} set. Creating Answer...`, eye);
+                        const answer = await pc.createAnswer();
+                        log(`Answer for ${eye} created. Setting local description...`, eye);
+                        await pc.setLocalDescription(answer);
+                        log(`Local Answer for ${eye} set. Sending Answer...`, eye);
+                        if(ws && ws.readyState === WebSocket.OPEN) {
+                            ws.send(JSON.stringify({ type: 'answer', sdp: answer.sdp, from_id: conn.clientId, eye: eye }));
+                        }
+                    } else if (msg.type === 'ice') {
+                        if (msg.candidate && msg.candidate.candidate) {
+                            log(`Received ICE for ${eye}. Adding: ${msg.candidate.candidate.substring(0,30)}...`, eye);
+                            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+                        } else if (msg.candidate === null) {
+                            log(`Received end-of-candidates marker for ${eye}.`, eye);
+                        } else {
+                            log(`Received invalid ICE data for ${eye}.`, eye);
+                        }
+                    }
+                } catch (e) {
+                    log(`Error processing WS message for ${eye}: ${e.name} - ${e.message}`, eye);
+                    console.error(`[${conn.clientId}] WS Message Processing Error (${eye}):`, e);
+                }
+            };
+            ws.onclose = (event) => {
+                log(`[${conn.clientId}] WebSocket for ${eye} disconnected. Code: ${event.code}, Reason: '${event.reason}', Clean: ${event.wasClean}`, eye);
+                if (connections[eye].ws === ws) { connections[eye].ws = null; }
+                if (connections[eye].offerRetryTimeout) { clearTimeout(connections[eye].offerRetryTimeout); connections[eye].offerRetryTimeout = null; }
+            };
+            ws.onerror = (error_event) => {
+                log(`===> ERROR_WS: [${conn.clientId}] WebSocket error for ${eye}. See console. Type: ${error_event.type}`, eye);
+                console.error(`[${conn.clientId}] WS Error (${eye}):`, error_event);
+                if (connections[eye].offerRetryTimeout) { clearTimeout(connections[eye].offerRetryTimeout); connections[eye].offerRetryTimeout = null; }
+            };
+            log(`===> 8. [${conn.clientId}] WebSocket event handlers for ${eye} set up.`, eye);
+        }
+
+        // THEN ASSIGN window.onload
+        window.onload = () => {
+            log("Page loaded. Automatically attempting to connect streams...");
+            try {
+                setupPeerConnectionAndSignaling('left'); // Changed name
+                setupPeerConnectionAndSignaling('right'); // Changed name
+            } catch (e) {
+                log(`Error in window.onload calling setup: ${e.message}`);
+            }
+            log("Automatic connection attempts initiated.");
+        };
+
+        log("Dual camera client (inline JS, auto-connect, corrected) loaded. Server should be running.");
+    </script>
+</body>
+</html>

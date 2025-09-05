@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>GStreamer WebRTC Receiver Test</title>
+    <style> body { font-family: sans-serif; } video { width: 80%; max-width: 960px; border: 1px solid black; } </style>
+</head>
+<body>
+    <h1>GStreamer WebRTC Video</h1>
+    <video id="remoteVideo" autoplay playsinline controls></video>
+    <h3>Logs:</h3>
+    <pre id="logs" style="max-height: 300px; overflow-y: scroll; border: 1px solid #ccc; padding: 5px;"></pre>
+    <script>
+        const videoElement = document.getElementById('remoteVideo');
+        const logsElement = document.getElementById('logs');
+        // Dynamically construct WebSocket URL based on current page's host and port
+        const wsProtocol = window.location.protocol === "https:" ? "wss":"ws";
+        const SIGNALING_URL = `${wsProtocol}://${window.location.hostname}:${window.location.port}/ws`; 
+        
+        let pc;
+        let ws;
+        const client_peer_id = "web_client_" + Math.random().toString(36).substring(2, 9);
+
+        function log(message) {
+            console.log(`[${client_peer_id}] ${message}`);
+            const p = document.createElement('p');
+            p.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+            logsElement.appendChild(p);
+            logsElement.scrollTop = logsElement.scrollHeight;
+        }
+
+        async function createPeerConnectionAndHandleSignaling() {
+            if (pc) {
+                log("Closing existing PeerConnection before creating a new one.");
+                pc.close();
+            }
+            pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+            log("PeerConnection created.");
+
+            pc.onicecandidate = event => {
+                if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
+                    log(`Sending local ICE candidate: ${event.candidate.candidate ? event.candidate.candidate.substring(0,30) + '...' : 'EndOfCandidates'}`);
+                    ws.send(JSON.stringify({ type: 'ice', candidate: event.candidate.toJSON(), from_id: client_peer_id }));
+                }
+            };
+
+            pc.ontrack = event => {
+                log(`Remote track received! Kind: ${event.track.kind}, ID: ${event.track.id}`);
+                if (event.streams && event.streams[0]) {
+                    videoElement.srcObject = event.streams[0];
+                } else { 
+                    let inboundStream = new MediaStream();
+                    inboundStream.addTrack(event.track);
+                    videoElement.srcObject = inboundStream;
+                }
+                videoElement.play().catch(e => log(`Video play error: ${e.name} - ${e.message}`));
+            };
+            
+            pc.oniceconnectionstatechange = () => log(`ICE Connection State: ${pc.iceConnectionState}`);
+            pc.onconnectionstatechange = () => {
+                log(`PeerConnection State: ${pc.connectionState}`);
+                if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+                    log("PeerConnection is closed/failed/disconnected.");
+                    // Optionally try to reconnect or clean up
+                }
+            };
+            pc.onsignalingstatechange = () => log(`Signaling State: ${pc.signalingState}`);
+
+            // We expect to receive video
+            pc.addTransceiver('video', { direction: 'recvonly' }); 
+            log("Added video transceiver (recvonly). Waiting for offer from GStreamer...");
+        }
+
+        function connectWebSocket() {
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                log("WebSocket already open or connecting.");
+                return;
+            }
+            ws = new WebSocket(SIGNALING_URL);
+            log(`Attempting to connect to signaling server: ${SIGNALING_URL}`);
+
+            ws.onopen = () => {
+                log('Connected to signaling server.');
+                ws.send(JSON.stringify({ type: 'join', id: client_peer_id, description: 'Web Test Receiver' }));
+                // Create PC once WebSocket is open, ready to receive offer
+                createPeerConnectionAndHandleSignaling(); 
+            };
+
+            ws.onmessage = async (event) => {
+                const msg = JSON.parse(event.data);
+                log(`Received from signaling server (type: ${msg.type}, from: ${msg.sender_id || msg.from_id || 'N/A'}): ${msg.sdp ? msg.sdp.substring(0,60)+'...' : JSON.stringify(msg.candidate).substring(0,60)+'...'}`);
+
+                if (msg.sender_id === client_peer_id) { // Ignore messages broadcasted from self
+                    log("Ignoring message from self via broadcast.");
+                    return;
+                }
+                
+                if (!pc) {
+                    log("PeerConnection not initialized when message received. This is unexpected if ws.onopen called start().");
+                    await createPeerConnectionAndHandleSignaling(); // Ensure PC exists
+                }
+                
+                try {
+                    if (msg.type === 'offer') {
+                        if (pc.signalingState !== "stable") {
+                             log(`Offer received in non-stable state (${pc.signalingState}). Attempting to handle... Consider offer/answer race or restart.`);
+                             // More robust handling might involve rollback or polite ignore if an offer is already being processed.
+                        }
+                        log('Received Offer from GStreamer. Setting remote description...');
+                        await pc.setRemoteDescription(new RTCSessionDescription({type: 'offer', sdp: msg.sdp}));
+                        log('Remote description (Offer) set. Creating Answer...');
+                        const answer = await pc.createAnswer();
+                        log('Answer created. Setting local description...');
+                        await pc.setLocalDescription(answer);
+                        log('Local description (Answer) set. Sending Answer...');
+                        ws.send(JSON.stringify({ type: 'answer', sdp: answer.sdp, from_id: client_peer_id }));
+                    } else if (msg.type === 'ice') {
+                        if (msg.candidate && msg.candidate.candidate) {
+                            log(`Received ICE candidate. Adding...`);
+                            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+                        } else {
+                            log("Received empty or invalid ICE candidate.");
+                        }
+                    } else if (msg.type === 'answer') {
+                        log("Received Answer (unexpected, GStreamer should send offer). Ignoring.");
+                    }
+                } catch (e) {
+                    log(`Error processing signaling message: ${e.name} - ${e.message}`);
+                    console.error("Signaling message processing error:", e);
+                }
+            };
+            ws.onclose = (event) => {
+                log(`Disconnected from signaling server. Code: ${event.code}, Reason: '${event.reason}'`);
+                if (pc) { pc.close(); pc = null; }
+            };
+            ws.onerror = (error) => {
+                log(`WebSocket error. See console for details.`);
+                console.error("WebSocket Error:", error);
+            };
+        }
+
+        // Automatically connect when the page loads.
+        // User can click Start/Stop buttons to re-initiate if needed.
+        window.onload = () => {
+            connectWebSocket(); 
+        };
+
+        // Buttons are for manual control if needed.
+        // document.getElementById('startButton').onclick = () => {
+        //     if (!ws || ws.readyState !== WebSocket.OPEN) {
+        //         connectWebSocket(); 
+        //     } else if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+        //         createPeerConnectionAndHandleSignaling(); 
+        //     } else {
+        //         log("Connection already in progress or established.");
+        //     }
+        // };
+        // document.getElementById('stopButton').onclick = () => {
+        //     if (pc) { pc.close(); log("Stream stopped via button."); pc = null; }
+        //     if (ws && ws.readyState === WebSocket.OPEN) { ws.close(1000, "Client stopped stream"); }
+        // };
+
+    </script>
+</body>
+</html>
